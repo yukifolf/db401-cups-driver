@@ -1,0 +1,3 @@
+# SN / Vretti DB401 (Zhuhai Poskey 2d37:8141) - XPL thermal label printer
+# Avoid soft-reset, which interrupts printing before the label reaches the tear bar.
+0x2D37 no-reattach unidir

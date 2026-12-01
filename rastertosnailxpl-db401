@@ -1,0 +1,298 @@
+#!/usr/bin/python3
+"""Zero-dependency CUPS raster-to-XPL filter for SN/Vretti DB401 (USB 2d37:8141).
+
+Works on any architecture (x86_64, ARM64, etc.) and any Linux distro/LXC
+container with Python 3.8+ and CUPS.
+"""
+
+import os
+import re
+import struct
+import sys
+
+
+_HAS_BIT_COUNT = hasattr(int, "bit_count")
+
+
+def _popcount(val):
+    return val.bit_count() if _HAS_BIT_COUNT else bin(val).count("1")
+
+
+def parse_ppd_defaults(ppd_path):
+    defaults = {}
+    if not ppd_path or not os.path.isfile(ppd_path):
+        return defaults
+    try:
+        with open(ppd_path, "r", encoding="latin-1", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\*Default(\w+):\s*(\S+)", line)
+                if m:
+                    defaults[m.group(1)] = m.group(2)
+                m2 = re.match(r'^\*MaxMediaWidth:\s*"?([0-9.]+)"?', line)
+                if m2:
+                    defaults["MaxMediaWidth"] = m2.group(1)
+    except OSError:
+        pass
+    return defaults
+
+
+def parse_cups_options(opt_str):
+    opts = {}
+    if not opt_str:
+        return opts
+    for token in opt_str.split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            opts[k] = v
+        elif token.startswith("no"):
+            opts[token[2:]] = "False"
+        else:
+            opts[token] = "True"
+    return opts
+
+
+def read_exact(stream, n):
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def decode_header(raw, endian):
+    hw_res_x, hw_res_y = struct.unpack_from(endian + "II", raw, 276)
+    width, height = struct.unpack_from(endian + "II", raw, 372)
+    bits_per_color, bits_per_pixel, bytes_per_line, color_order, color_space = (
+        struct.unpack_from(endian + "IIIII", raw, 384)
+    )
+    return {
+        "dpi_x": hw_res_x or 203,
+        "dpi_y": hw_res_y or 203,
+        "width": width,
+        "height": height,
+        "bpc": bits_per_color,
+        "bpp": bits_per_pixel,
+        "bpl": bytes_per_line,
+        "cspace": color_space,
+    }
+
+
+def pack_rows_stdlib(raw_pixels, width, height, bpl, bpp, is_cspace_k, threshold, mirror, negative):
+    """Convert CUPS raster pixels to packed 1-bit MSB-first rows (1 = black, 0 = white)."""
+    in_row_bytes = (width + 7) // 8
+    pad_bits = in_row_bytes * 8 - width
+    pad_str = b"0" * pad_bits
+
+    if bpp == 8:
+        # CUPS_CSPACE_K (3): 0 = white, 255 = black -> black when p >= threshold
+        # CUPS_CSPACE_W (0): 0 = black, 255 = white -> black when p < (256 - threshold)
+        if is_cspace_k:
+            black_cond = lambda p: p >= threshold
+        else:
+            inv_thr = 256 - threshold
+            black_cond = lambda p: p < inv_thr
+
+        if negative:
+            tbl = bytes(ord("0") if black_cond(i) else ord("1") for i in range(256))
+        else:
+            tbl = bytes(ord("1") if black_cond(i) else ord("0") for i in range(256))
+
+        for y in range(height):
+            row = raw_pixels[y * bpl : y * bpl + width]
+            if mirror:
+                row = row[::-1]
+            val = int(row.translate(tbl) + pad_str, 2)
+            yield _popcount(val), val.to_bytes(in_row_bytes, "big")
+    elif bpp == 1:
+        # 1 bpp packed input; CUPS_CSPACE_K: 1 = black, CUPS_CSPACE_W: 0 = black
+        invert = (not is_cspace_k) ^ negative
+        right_rem = width % 8
+        right_mask = (0xFF << (8 - right_rem)) & 0xFF if right_rem else 0xFF
+        inv_tbl = bytes(255 - i for i in range(256))
+        rev_tbl = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
+
+        for y in range(height):
+            row = raw_pixels[y * bpl : y * bpl + in_row_bytes]
+            if invert:
+                row = row.translate(inv_tbl)
+            if mirror:
+                bits = "".join(f"{b:08b}" for b in row)[:width][::-1]
+                val = int(bits + ("0" * pad_bits), 2)
+                yield _popcount(val), val.to_bytes(in_row_bytes, "big")
+            else:
+                if right_rem:
+                    row = row[:-1] + bytes([row[-1] & right_mask])
+                val = int.from_bytes(row, "big")
+                yield _popcount(val), row
+    else:
+        raise ValueError(f"Unsupported bits per pixel: {bpp}")
+
+
+def pack_rows_dither(raw_pixels, width, height, bpl, bpp, is_cspace_k, mirror, negative):
+    """Optional Floyd-Steinberg dithering using Pillow if installed."""
+    from PIL import Image
+
+    if bpp == 8:
+        img = Image.frombytes("L", (width, height), raw_pixels, "raw", "L", bpl, 1)
+        if is_cspace_k:
+            img = img.point(lambda p: 255 - p)
+    elif bpp == 1:
+        img = Image.frombytes("1", (width, height), raw_pixels, "raw", "1", bpl, 1).convert("L")
+        if is_cspace_k:
+            img = img.point(lambda p: 255 - p)
+    else:
+        raise ValueError(f"Unsupported bits per pixel: {bpp}")
+
+    if mirror:
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    if negative:
+        img = img.point(lambda p: 255 - p)
+
+    mono = img.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+    in_row_bytes = (width + 7) // 8
+    inv_tbl = bytes(255 - i for i in range(256))
+    inv_raw = mono.tobytes().translate(inv_tbl)
+    right_rem = width % 8
+    right_mask = (0xFF << (8 - right_rem)) & 0xFF if right_rem else 0xFF
+
+    for y in range(height):
+        row = inv_raw[y * in_row_bytes : (y + 1) * in_row_bytes]
+        if right_rem:
+            row = row[:-1] + bytes([row[-1] & right_mask])
+        val = int.from_bytes(row, "big")
+        yield _popcount(val), row
+
+
+def main():
+    if len(sys.argv) < 6:
+        sys.stderr.write("Usage: rastertosnailxpl-db401 job user title copies options [file]\n")
+        return 1
+
+    options_str = sys.argv[5]
+    input_path = sys.argv[6] if len(sys.argv) >= 7 else None
+
+    opts = parse_ppd_defaults(os.environ.get("PPD"))
+    opts.update(parse_cups_options(options_str))
+
+    speed_str = opts.get("PrintSpeed", "Normal")
+    try:
+        speed_val = int(speed_str)
+        speed_byte = speed_val - 2 if speed_val > 1 else speed_val
+    except ValueError:
+        speed_byte = 0
+    speed_byte = max(0, min(255, speed_byte))
+
+    darkness_map = {"Light": 0, "Middle": 1, "Dark": 2}
+    darkness_byte = darkness_map.get(opts.get("Darkness", "Middle"), 1)
+
+    paper_type_map = {"Continue": 0, "LabelGaps": 1, "LabelMark": 2}
+    paper_type = paper_type_map.get(opts.get("PaperType", "LabelGaps"), 1)
+
+    try:
+        gap_mm = float(opts.get("GapsHeight", "3"))
+    except ValueError:
+        gap_mm = 3.0
+
+    try:
+        max_media_pt = float(opts.get("MaxMediaWidth", "306.14"))
+    except ValueError:
+        max_media_pt = 306.14
+
+    try:
+        brightness = int(opts.get("Brightness", "0"))
+    except ValueError:
+        brightness = 0
+    threshold = max(1, min(255, 128 + brightness))
+
+    mirror = opts.get("MirrorImage", "False").lower() in ("true", "1", "yes")
+    negative = opts.get("NegativeImage", "False").lower() in ("true", "1", "yes")
+    halftone = opts.get("HalftoneType", "None")
+
+    in_stream = open(input_path, "rb") if input_path else sys.stdin.buffer
+    out_stream = sys.stdout.buffer
+
+    try:
+        magic = read_exact(in_stream, 4)
+        if magic in (b"2SaR", b"3SaR"):
+            endian = "<"
+        elif magic in (b"RaS2", b"RaS3"):
+            endian = ">"
+        else:
+            sys.stderr.write(f"ERROR: Unsupported CUPS raster magic: {magic!r}\n")
+            return 1
+
+        # Job print settings: ESC s 0x01 0x00 0x00 <speed> <darkness>
+        out_stream.write(bytes([0x1B, 0x73, 0x01, 0x00, 0x00, speed_byte, darkness_byte]))
+
+        page_num = 0
+        while True:
+            raw_hdr = read_exact(in_stream, 1796)
+            if len(raw_hdr) < 1796:
+                break
+
+            hdr = decode_header(raw_hdr, endian)
+            width = hdr["width"]
+            height = hdr["height"]
+            bpl = hdr["bpl"]
+            bpp = hdr["bpp"]
+            dpi = hdr["dpi_x"]
+
+            if width == 0 or height == 0 or bpl == 0:
+                break
+
+            raw_pixels = read_exact(in_stream, bpl * height)
+            if len(raw_pixels) < bpl * height:
+                break
+
+            page_num += 1
+            is_cspace_k = hdr["cspace"] == 3
+            in_row_bytes = (width + 7) // 8
+
+            max_dots = int(round((max_media_pt / 72.0) * dpi))
+            left_pad_bytes = max(0, (max_dots - width) // 16)
+            left_pad = b"\x00" * left_pad_bytes
+            out_row_bytes = 2 + left_pad_bytes + in_row_bytes
+            gap_dots = int(round((gap_mm / 25.4) * dpi))
+
+            siz_hdr = b"SIZ" + struct.pack(
+                "<BHHHHH", paper_type, width, height, gap_dots, 0, ((page_num - 1) % 8999) + 1
+            )
+            img_hdr = b"\x1d\x76\x30\x00" + struct.pack("<HH", out_row_bytes, height)
+
+            row_iter = None
+            if halftone != "None":
+                try:
+                    row_iter = pack_rows_dither(
+                        raw_pixels, width, height, bpl, bpp, is_cspace_k, mirror, negative
+                    )
+                except ImportError:
+                    row_iter = None
+
+            if row_iter is None:
+                row_iter = pack_rows_stdlib(
+                    raw_pixels, width, height, bpl, bpp, is_cspace_k, threshold, mirror, negative
+                )
+
+            out_chunks = [siz_hdr, img_hdr]
+            for black_count, row in row_iter:
+                out_chunks.append(struct.pack("<H", black_count))
+                if left_pad_bytes:
+                    out_chunks.append(left_pad)
+                out_chunks.append(row)
+
+            out_stream.write(b"".join(out_chunks))
+            out_stream.flush()
+            sys.stderr.write(f"PAGE: {page_num} 1\n")
+    finally:
+        if input_path:
+            in_stream.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
