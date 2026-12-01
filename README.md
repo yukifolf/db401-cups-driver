@@ -20,7 +20,7 @@ This repository replaces the closed-source binary with a clean, self-contained P
 ### Option 1: Universal installer (any distro / LXC container)
 
 ```bash
-git clone https://github.com/<your-username>/db401-cups-driver.git
+git clone https://github.com/yukifolf/db401-cups-driver.git
 cd db401-cups-driver
 sudo ./install.sh
 ```
